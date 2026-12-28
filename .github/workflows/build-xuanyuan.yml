@@ -1,0 +1,200 @@
+name: Build Xuanyuan PABL-FB v3.1 (private seed)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-xuanyuan-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  WORK_DIR: /home/runner/edkii_tb522_work
+  MU_ALOHA_COMMIT: 14ef986c8dd29dd82ef3067a1ebaa9cdd02450c1
+  CLO_ABL_TAG: KERNEL.PLATFORM.4.0.r1-15000-kernel.0
+  CLO_ABL_COMMIT: c63d5920b04d93c182adeb764d8befa796406ae6
+  NUGET_VERSION: "8.0.1"
+  NUGET_SHA256: 9d5477e6945035f9200391f20e42446590f8eab173a0fef5dd34c00e6f2e67b7
+  CLANG_BIN: /usr/lib/llvm-14/bin/
+  CLANGPDB_BIN: /usr/lib/llvm-14/bin/
+  SEED_REPO: ${{ vars.FW_SEED_REPO }}
+  SEED_TAG: ${{ vars.FW_SEED_TAG }}
+
+jobs:
+  build-xuanyuan:
+    name: Build and verify Xuanyuan v3.1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install LLVM-14 and EDK2 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-14 \
+            lld-14 \
+            llvm-14 \
+            gcc-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            linux-libc-dev-arm64-cross \
+            mono-devel \
+            ca-certificates-mono \
+            build-essential \
+            uuid-dev \
+            nasm \
+            acpica-tools \
+            rsync \
+            curl \
+            git \
+            xz-utils \
+            ca-certificates \
+            fonts-dejavu-core \
+            fonts-droid-fallback \
+            libfreetype6
+          /usr/lib/llvm-14/bin/clang --version | grep -q "14\."
+          /usr/lib/llvm-14/bin/lld-link --version
+          /usr/lib/llvm-14/bin/llvm-objcopy --version
+          aarch64-linux-gnu-gcc --version | head -n 1
+
+      - name: Check pinned mu_aloha_platforms and key submodule cache
+        id: mu-submods-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.WORK_DIR }}/mu_aloha_platforms
+          key: mu-aloha-submods-${{ env.MU_ALOHA_COMMIT }}-${{ hashFiles('scripts/init_mu_submodules.sh') }}
+
+      - name: Provision clean mu_aloha_platforms and shallow key submodules
+        if: steps.mu-submods-cache.outputs.cache-hit != 'true'
+        run: bash scripts/init_mu_submodules.sh
+
+      - name: Save clean mu_aloha_platforms and key submodules cache
+        if: steps.mu-submods-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.WORK_DIR }}/mu_aloha_platforms
+          key: mu-aloha-submods-${{ env.MU_ALOHA_COMMIT }}-${{ hashFiles('scripts/init_mu_submodules.sh') }}
+
+      - name: Cache CLO ABL EDK2 baseline
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.WORK_DIR }}/clo_abl_edk2
+          key: clo-abl-${{ env.CLO_ABL_TAG }}-${{ env.CLO_ABL_COMMIT }}
+
+      - name: Cache NuGet binary and packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.WORK_DIR }}/bin
+            ${{ env.WORK_DIR }}/.nuget/packages
+          key: nuget-${{ env.NUGET_VERSION }}-${{ env.NUGET_SHA256 }}-${{ env.MU_ALOHA_COMMIT }}
+
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-ubuntu2404-py311-${{ hashFiles('scripts/requirements.lock.txt') }}
+
+      - name: Setup pinned upstream repositories and Python venv
+        run: bash scripts/setup_wsl_env.sh
+
+      - name: Download private seed assets
+        env:
+          GH_TOKEN: ${{ secrets.FW_SEED_GH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "ERROR: repository secret FW_SEED_GH_TOKEN is not configured" >&2
+            exit 1
+          fi
+          if [ -z "${SEED_REPO:-}" ]; then SEED_REPO="${GITHUB_REPOSITORY_OWNER}/xuanyuan-pabl-fb-seeds"; fi
+          if [ -z "${SEED_TAG:-}" ]; then SEED_TAG="seeds-v1"; fi
+          mkdir -p private_inputs
+          for asset in sm8750-xiaomi-xuanyuan.tar.xz GKI_boot_clean.img.xz xuanyuan-flash-support.tar.xz; do
+            echo "Downloading ${asset} from ${SEED_REPO}@${SEED_TAG}..."
+            gh release download "${SEED_TAG}" --repo "${SEED_REPO}" --pattern "${asset}" --dir private_inputs
+          done
+          ls -lh private_inputs
+
+      - name: Extract DXE from pure 15U stock seed
+        run: |
+          set -euo pipefail
+          python3 scripts/extract_dxe.py \
+            --device sm8750/xiaomi-xuanyuan \
+            --firmware private_inputs/sm8750-xiaomi-xuanyuan.tar.xz
+
+      - name: Clean build xuanyuan v3.1 firmware
+        env:
+          CLEAN_BUILD: "1"
+          BUILD_MODULE: "0"
+          GENERATE_UPDATE_JSON: "0"
+          EXPORT_PATCH: "0"
+        run: bash scripts/build.sh --target sm8750/xiaomi-xuanyuan --clean
+
+      - name: Verify rebuilt firmware
+        run: python3 scripts/verify_rebuilt_images.py --device-spec sm8750/xiaomi-xuanyuan
+
+      - name: Package fake-relock switch tool
+        run: |
+          set -euo pipefail
+          IMAGES_DIR="output/target/product/sm8750/xiaomi-xuanyuan/nosb_debug/images"
+          WORK="$(mktemp -d)"
+          KIT="${WORK}/xuanyuan-fakelock-switch"
+          mkdir -p "${KIT}/assets" "${KIT}/bin" "${KIT}/scripts" dist
+          xz -dc private_inputs/GKI_boot_clean.img.xz > "${WORK}/GKI_boot_clean.img"
+          python3 tools/xuanyuan/trailing_boot_tool.py pack \
+            --front "${IMAGES_DIR}/uefi_xuanyuan_nosb_v4.img" \
+            --trailing "${WORK}/GKI_boot_clean.img" \
+            -o "${KIT}/assets/boot_trailing_gki_v31.img"
+          tar -xJf private_inputs/xuanyuan-flash-support.tar.xz -C "${KIT}"
+          cp -f tools/xuanyuan/xuanyuan-switch.bat "${KIT}/"
+          cp -f tools/xuanyuan/xuanyuan_switch.ps1 "${KIT}/scripts/"
+          cp -f tools/xuanyuan/SWITCH_TOOL_README.txt "${KIT}/README.txt"
+          (
+            cd "${KIT}"
+            sha256sum assets/* bin/* scripts/* xuanyuan-switch.bat README.txt > SHA256SUMS.txt
+          )
+          python3 - "${KIT}" dist/xuanyuan-fakelock-switch-tool.zip <<'PY'
+          import sys, zipfile
+          from pathlib import Path
+          src = Path(sys.argv[1])
+          dst = Path(sys.argv[2])
+          with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+              for p in sorted(src.rglob("*")):
+                  if p.is_file():
+                      z.write(p, (Path(src.name) / p.relative_to(src)).as_posix())
+          PY
+          sha256sum dist/xuanyuan-fakelock-switch-tool.zip
+          ls -lh dist/xuanyuan-fakelock-switch-tool.zip
+
+      - name: Upload switch tool artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xuanyuan-fakelock-switch-tool
+          path: dist/xuanyuan-fakelock-switch-tool.zip
+          retention-days: 7
+          if-no-files-found: error
